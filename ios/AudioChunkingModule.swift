@@ -17,6 +17,14 @@ class AudioChunkingModule: RCTEventEmitter, AVAudioRecorderDelegate {
     private var wasInterrupted = false
     // Guards against emitting onLastChunkReady more than once so JS never double-transcribes.
     private var lastChunkEmitted = false
+    // Bumped each time a resume attempt starts; a stale retry from an earlier attempt
+    // (e.g. after stopRecording() or a fresh interruption) checks this before acting.
+    private var resumeAttemptToken = 0
+    // Delays (seconds) between reactivation retries after an interruption ends. iOS either
+    // lets us reactivate almost immediately or not at all for a while (e.g. the system audio
+    // session hasn't fully released after a declined call) — four attempts over ~2.6s catches
+    // the former without materially delaying the "tell the clinician" failure path.
+    private let resumeRetryDelays: [TimeInterval] = [0, 0.3, 0.8, 1.5]
 
     // Legacy properties (unused with recorder approach)
     private var audioEngine: AVAudioEngine?
@@ -34,7 +42,7 @@ class AudioChunkingModule: RCTEventEmitter, AVAudioRecorderDelegate {
 
     @objc
     override func supportedEvents() -> [String]! {
-        return ["onChunkReady", "onLastChunkReady", "onDebug", "onAudioRouteChange"]
+        return ["onChunkReady", "onLastChunkReady", "onDebug", "onAudioRouteChange", "onRecordingInterruption"]
     }
 
     @objc
@@ -45,7 +53,7 @@ class AudioChunkingModule: RCTEventEmitter, AVAudioRecorderDelegate {
     // MARK: - Session Setup
     override init() {
         super.init()
-        setupAudioSession()
+        configureAudioSessionCategory()
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(routeDidChange(_:)),
@@ -58,20 +66,34 @@ class AudioChunkingModule: RCTEventEmitter, AVAudioRecorderDelegate {
             name: AVAudioSession.interruptionNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(mediaServicesWereReset(_:)),
+            name: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil
+        )
     }
 
     deinit {
         NotificationCenter.default.removeObserver(self)
     }
 
-    private func setupAudioSession() {
+    // Sets the category only — this does not take the audio session from other apps.
+    // Called once at init so getAvailableInputs()/permission UI etc. work before the
+    // first recording starts; actual activation (which does interrupt other audio) is
+    // deferred to activateAudioSession(), called only when a recording is really about
+    // to run. Doing setActive(true) here too (as this module used to) silenced the
+    // user's music the moment the app launched, not when they started recording.
+    private func configureAudioSessionCategory() {
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth])
-            try session.setActive(true)
+            try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth])
         } catch {
-            sendEvent(withName: "onDebug", body: "Failed to setup audio session: \(error)")
+            sendEvent(withName: "onDebug", body: "Failed to configure audio session category: \(error)")
         }
+    }
+
+    private func activateAudioSession() throws {
+        try AVAudioSession.sharedInstance().setActive(true)
     }
 
     private func resetModuleState() {
@@ -121,28 +143,76 @@ class AudioChunkingModule: RCTEventEmitter, AVAudioRecorderDelegate {
             guard isRecording, !wasInterrupted else { return }
             wasInterrupted = true
             recorder?.stop()
+            sendEvent(withName: "onRecordingInterruption", body: ["phase": "began"])
 
         case .ended:
-            // Re-activate the session and restart the chunk loop so recording continues and
-            // the terminal onLastChunkReady will still fire when the user stops.
+            // Kick off the resume-with-retry sequence below. wasInterrupted stays true
+            // until a retry actually succeeds, so stopRecording()'s existing fast path still
+            // correctly flushes a terminal chunk if the user stops mid-retry.
             guard isRecording, wasInterrupted else { return }
-            wasInterrupted = false
-            let optionsValue = info?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-            let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-            do {
-                try AVAudioSession.sharedInstance().setActive(true)
-                reapplyPreferredInput()
-                recordNextChunk()
-                sendEvent(withName: "onDebug", body: "[Interruption] resumed recording shouldResume=\(options.contains(.shouldResume))")
-            } catch {
-                // Leave isRecording true; stopRecording still has a fallback that guarantees
-                // JS won't hang in "Processing" even if we can't reactivate here.
-                sendEvent(withName: "onDebug", body: "[Interruption] failed to resume: \(error)")
-            }
+            resumeAttemptToken += 1
+            attemptResume(token: resumeAttemptToken, attempt: 0)
 
         @unknown default:
             break
         }
+    }
+
+    // Retries AVAudioSession reactivation after an interruption ends. iOS sometimes refuses
+    // (`!int` / NSOSStatusErrorDomain 560557684, "can't interrupt others") for a brief window
+    // right after a call's audio tears down even in the background; a few short retries
+    // recovers most of those without materially delaying the terminal-failure path for the
+    // rest. `token` guards against acting on a stale attempt superseded by a newer
+    // interruption cycle or an explicit stop.
+    private func attemptResume(token: Int, attempt: Int) {
+        guard token == resumeAttemptToken, isRecording, wasInterrupted else { return }
+        do {
+            try activateAudioSession()
+            wasInterrupted = false
+            reapplyPreferredInput()
+            recordNextChunk()
+            sendEvent(withName: "onDebug", body: "[Interruption] resumed recording (attempt \(attempt + 1))")
+            sendEvent(withName: "onRecordingInterruption", body: ["phase": "resumed"])
+        } catch {
+            guard attempt + 1 < resumeRetryDelays.count else {
+                sendEvent(withName: "onDebug", body: "[Interruption] failed to resume after \(attempt + 1) attempts: \(error)")
+                failInterruption(reason: "\(error)")
+                return
+            }
+            let delay = resumeRetryDelays[attempt + 1]
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.attemptResume(token: token, attempt: attempt + 1)
+            }
+        }
+    }
+
+    // Gives up on the current recording after an unrecoverable interruption (resume retries
+    // exhausted, or a media-services reset). Corrects isRecording so the module stops
+    // claiming to record, flushes a terminal chunk so JS's Stop-wait resolves even without
+    // an explicit Stop, and tells JS directly so it can alert the clinician and finalize the
+    // day right away instead of waiting on a Stop that would otherwise hang forever.
+    private func failInterruption(reason: String) {
+        isRecording = false
+        wasInterrupted = false
+        recorder = nil
+        emitLastChunk([
+            "audioData": "",
+            "format": "m4a",
+            "chunkNumber": chunkCounter,
+            "empty": true
+        ])
+        sendEvent(withName: "onRecordingInterruption", body: ["phase": "failed", "reason": reason])
+    }
+
+    @objc private func mediaServicesWereReset(_ notification: Notification) {
+        sendEvent(withName: "onDebug", body: "[MediaServicesReset] isRecording=\(isRecording)")
+        guard isRecording else { return }
+        // The whole audio engine/session is invalid now (recorder included) — retrying
+        // reactivation isn't meaningful. Reconfigure the category fresh so the *next*
+        // recording start (a new AudioChunkingModule session) works.
+        resumeAttemptToken += 1
+        configureAudioSessionCategory()
+        failInterruption(reason: "media_services_reset")
     }
 
     private func availableInputsList() -> [[String: String]] {
@@ -219,7 +289,7 @@ class AudioChunkingModule: RCTEventEmitter, AVAudioRecorderDelegate {
                 return
             }
             do {
-                try AVAudioSession.sharedInstance().setActive(true)
+                try self.activateAudioSession()
 
                 // Guard against stale preferred input: the device may have been removed while the
                 // session was inactive (iOS doesn't fire oldDeviceUnavailable in that case).
