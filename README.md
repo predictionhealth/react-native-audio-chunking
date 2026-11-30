@@ -66,6 +66,18 @@ eventEmitter.addListener("onDebug", (message) => {
   console.log("Debug:", message);
 });
 
+eventEmitter.addListener("onAudioRouteChange", (event) => {
+  console.log("Audio route changed:", event);
+});
+
+eventEmitter.addListener("onRecordingInterruption", (event) => {
+  console.log("Recording interruption:", event);
+  // event.phase is "began" (a call or other higher-priority audio took the
+  // mic), "resumed" (recording continued automatically), or "failed" (it
+  // couldn't resume — the recording has stopped; onLastChunkReady already
+  // fired with its terminal chunk)
+});
+
 // Start recording
 await AudioChunkingModule.startChunkedRecording();
 
@@ -123,15 +135,59 @@ Emitted when a chunk is completed (except the last one).
 
 #### `onLastChunkReady`
 
-Emitted when the final chunk is completed after stopping recording.
+Emitted exactly once per recording session, as the terminal signal that recording has fully ended — whether because `stopRecording()` was called, or because an interruption couldn't be recovered from (see `onRecordingInterruption` below) and the module gave up on its own. Always listen for this event to know when it's safe to stop waiting on more audio for a session, rather than inferring it from `stopRecording()`'s promise resolving.
 
-**Payload:** Same as `onChunkReady`
+**Payload:** Same as `onChunkReady` when real audio was captured. If recording ended with nothing left to flush (e.g. an unrecoverable interruption with no in-progress chunk, or the final chunk's file couldn't be read), the payload is an empty marker instead:
+
+```javascript
+{
+  audioData: "",
+  format: "m4a",
+  chunkNumber: number,
+  empty: true
+}
+```
 
 #### `onDebug`
 
-Emitted for debugging information.
+Emitted for debugging information throughout the recording lifecycle (session setup, interruption handling, route changes, chunk boundaries, recorder errors).
 
 **Payload:** `string` - Debug message
+
+#### `onAudioRouteChange`
+
+Emitted when the set of available or active audio input devices changes (e.g. a Bluetooth or wired mic connects/disconnects).
+
+**Payload (iOS):**
+
+```javascript
+{
+  inputs: [{ name: string, uid: string, portType: string }],       // all available inputs
+  activeInputs: [{ name: string, uid: string, portType: string }], // inputs in the current route
+  reason: number   // raw AVAudioSession.RouteChangeReason value (see Apple's docs);
+                   // also synthesized as 2 ("oldDeviceUnavailable") when a previously
+                   // selected preferred input is no longer connected at recording start
+}
+```
+
+**Payload (Android):** `{ inputs: [{ name: string, uid: string, portType: string }] }` — only the available-inputs list is sent (no `activeInputs` or `reason`); fired whenever an audio device is added or removed.
+
+#### `onRecordingInterruption`
+
+Emitted for the lifecycle of an audio-session interruption — a phone call, another app taking Android audio focus, or an iOS media-services reset — so callers have a structured signal instead of having to parse `onDebug` strings.
+
+**Payload:**
+
+```javascript
+{
+  phase: "began" | "resumed" | "failed",
+  reason: string   // present only when phase === "failed"
+}
+```
+
+- **`began`** — the system took the microphone. Recording is paused; the module is retrying on its own.
+- **`resumed`** — the module reactivated the session and recording continued automatically. No action needed.
+- **`failed`** — the module could not recover (e.g. iOS's `AVAudioSession.setActive(true)` kept failing after a call ended, or Android couldn't reacquire audio focus after another app took it permanently). The recording has been stopped: `isRecording` is corrected internally and `onLastChunkReady` has already fired (or fires immediately after) with its terminal chunk. `reason` is a short machine-readable string, e.g. `"media_services_reset"`, `"audio_focus_loss_permanent"`, or the underlying native error description. Callers should treat this as the recording having ended and surface it to the user — nothing will resume on its own after `failed`.
 
 ## Platform Differences
 
