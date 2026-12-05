@@ -62,6 +62,15 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
     @Volatile private var wasInterrupted = false
     // Guards against emitting onLastChunkReady more than once so JS never double-transcribes.
     @Volatile private var lastChunkEmitted = false
+    // Bumped each time a permanent-focus-loss give-up sequence starts, so a stale retry
+    // (superseded by focus gain, a fresh loss, or an explicit stop) can tell it no longer
+    // applies.
+    @Volatile private var focusLossToken = 0
+    // Reacquire attempts for AUDIOFOCUS_LOSS (permanent — e.g. another app took over media
+    // playback for good) before giving up. Unlike AUDIOFOCUS_LOSS_TRANSIENT (a phone call,
+    // which hands focus back on its own via AUDIOFOCUS_GAIN), nothing guarantees focus ever
+    // comes back here, so we proactively re-request it a few times before surfacing failure.
+    private val focusReacquireDelaysMs: List<Long> = listOf(0L, 500L, 1200L)
     // Serializes chunk transitions across the native-modules thread, the chunk Timer
     // thread, and the audio-focus handler thread so they can't tear down / spin up the
     // recorder concurrently.
@@ -322,7 +331,11 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
 
     // MARK: - Interruption handling (audio focus)
 
-    private fun requestAudioFocus() {
+    // Returns the synchronous request result (AudioManager.AUDIOFOCUS_REQUEST_GRANTED/FAILED/
+    // DELAYED) so callers reacquiring focus after a permanent loss can tell immediately
+    // whether it's back, rather than only waiting on the AUDIOFOCUS_GAIN callback (which an
+    // immediate synchronous grant doesn't always re-fire).
+    private fun requestAudioFocus(): Int {
         val audioManager = reactApplicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val attributes = AudioAttributes.Builder()
@@ -336,6 +349,7 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
             audioFocusRequest = request
             val result = audioManager.requestAudioFocus(request)
             sendDebugEvent("requestAudioFocus result=$result")
+            return result
         } else {
             @Suppress("DEPRECATION")
             val result = audioManager.requestAudioFocus(
@@ -344,6 +358,7 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
                 AudioManager.AUDIOFOCUS_GAIN
             )
             sendDebugEvent("requestAudioFocus(legacy) result=$result")
+            return result
         }
     }
 
@@ -361,28 +376,86 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
     private fun handleAudioFocusChange(focusChange: Int) {
         sendDebugEvent("[Interruption] focusChange=$focusChange isRecording=$isRecording wasInterrupted=$wasInterrupted")
         when (focusChange) {
-            // A phone call (or other higher-priority capture) takes the mic. Flush the
-            // audio captured so far as a chunk and suspend the loop; AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
-            // is intentionally ignored (that's ducking, not an interruption).
-            AudioManager.AUDIOFOCUS_LOSS,
+            // A phone call takes the mic transiently — it hands focus back on its own via
+            // AUDIOFOCUS_GAIN, so just flush and wait. AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK is
+            // intentionally ignored (that's ducking, not an interruption).
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> synchronized(chunkLock) {
-                if (isRecording && !wasInterrupted) {
-                    wasInterrupted = true
-                    chunkTimer?.cancel()
-                    chunkTimer = null
-                    finishCurrentChunk(isLast = false)
+                beginInterruption()
+            }
+            // Permanent loss (another app took over media playback for good) is NOT
+            // guaranteed to come back via AUDIOFOCUS_GAIN the way transient loss does, so
+            // proactively retry reacquiring focus a few times before giving up and telling JS.
+            AudioManager.AUDIOFOCUS_LOSS -> synchronized(chunkLock) {
+                if (beginInterruption()) {
+                    focusLossToken++
+                    attemptFocusReacquire(focusLossToken, 0)
                 }
             }
             // The call ended and we have focus again: restart the chunk loop so recording
-            // continues and the terminal onLastChunkReady will still fire on stop.
+            // continues and the terminal onLastChunkReady will still fire on stop. Also
+            // invalidates any in-flight permanent-loss reacquire retries.
             AudioManager.AUDIOFOCUS_GAIN -> synchronized(chunkLock) {
                 if (isRecording && wasInterrupted) {
+                    focusLossToken++
                     wasInterrupted = false
                     recordNextChunk()
+                    sendEvent("onRecordingInterruption", Arguments.createMap().apply { putString("phase", "resumed") })
                     sendDebugEvent("[Interruption] resumed recording")
                 }
             }
         }
+    }
+
+    // Flushes the in-progress chunk and suspends the loop on the first focus-loss callback
+    // for this interruption (duplicate callbacks while already interrupted are no-ops).
+    // Returns whether this call actually entered the interrupted state.
+    private fun beginInterruption(): Boolean {
+        if (!isRecording || wasInterrupted) return false
+        wasInterrupted = true
+        chunkTimer?.cancel()
+        chunkTimer = null
+        finishCurrentChunk(isLast = false)
+        sendEvent("onRecordingInterruption", Arguments.createMap().apply { putString("phase", "began") })
+        return true
+    }
+
+    // Retries reacquiring audio focus after a permanent AUDIOFOCUS_LOSS. `token` guards
+    // against acting on a stale retry superseded by a focus gain, a fresh loss, or an
+    // explicit stop.
+    private fun attemptFocusReacquire(token: Int, attempt: Int) {
+        focusHandler.postDelayed({
+            synchronized(chunkLock) {
+                if (token == focusLossToken && isRecording && wasInterrupted) {
+                    val result = requestAudioFocus()
+                    if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                        wasInterrupted = false
+                        recordNextChunk()
+                        sendEvent("onRecordingInterruption", Arguments.createMap().apply { putString("phase", "resumed") })
+                        sendDebugEvent("[Interruption] resumed recording (focus reacquired, attempt ${attempt + 1})")
+                    } else if (attempt + 1 < focusReacquireDelaysMs.size) {
+                        attemptFocusReacquire(token, attempt + 1)
+                    } else {
+                        sendDebugEvent("[Interruption] failed to reacquire audio focus after ${attempt + 1} attempts")
+                        failInterruption("audio_focus_loss_permanent")
+                    }
+                }
+            }
+        }, focusReacquireDelaysMs[attempt])
+    }
+
+    // Gives up on the current recording after an unrecoverable interruption. Corrects
+    // isRecording so the module stops claiming to record, flushes a terminal chunk so JS's
+    // Stop-wait resolves even without an explicit Stop, and tells JS directly so it can alert
+    // the clinician and finalize the day right away.
+    private fun failInterruption(reason: String) = synchronized(chunkLock) {
+        isRecording = false
+        wasInterrupted = false
+        emitLastChunk(emptyLastChunkPayload())
+        abandonAudioFocus()
+        sendEvent("onRecordingInterruption", Arguments.createMap().apply {
+            putString("phase", "failed")
+            putString("reason", reason)
+        })
     }
 
     private fun emitLastChunk(payload: WritableMap) {
