@@ -3,16 +3,43 @@ import AVFoundation
 import React
 
 @objc(AudioChunkingModule)
-class AudioChunkingModule: RCTEventEmitter, AVAudioRecorderDelegate {
+class AudioChunkingModule: RCTEventEmitter {
     // MARK: - Properties
-    private var recorder: AVAudioRecorder?
+
+    // A single AVAudioEngine instance spans the whole recording session — unlike the old
+    // per-chunk AVAudioRecorder, the input tap is never stopped/restarted at a chunk
+    // boundary, so iOS only has to accept this as "legitimate background audio" once, at
+    // session start, instead of re-judging it every chunkDurationMs. That repeated judgment
+    // call is what let the process get silently suspended mid-session (see git history /
+    // the Dec 2026 incident notes on this file before the engine rewrite).
+    private var engine: AVAudioEngine?
+    // Non-nil only when the input bus's native format doesn't already match targetFormat
+    // (e.g. a multi-channel input). Rebuilt whenever the native format changes.
+    private var converter: AVAudioConverter?
+    // Mono, at the input's native sample rate (deliberately not resampled — this module
+    // has always shipped mono AAC, but forcing a specific sample rate here would require
+    // an extra resampling pass for no real benefit).
+    private var targetFormat: AVAudioFormat?
+    private var currentFile: AVAudioFile?
+    private var currentFileFrames: AVAudioFramePosition = 0
+    // Highest absolute sample value written to the current chunk so far — cheap enough to
+    // scan per-buffer, and reported on [ChunkFinished] so a silent chunk is visible straight
+    // from Datadog (peak≈0) instead of only discoverable by downloading and playing the file.
+    private var peakAmplitudeInCurrentChunk: Float = 0
+    private var chunkFrameThreshold: AVAudioFramePosition = 0
+    // Serializes every read/write of the properties above: the tap delivers buffers on a
+    // dedicated thread, while start/stop/interruption/config-change handling runs on the
+    // main thread. Without this, a route change could rotate the chunk file out from under
+    // an in-flight write.
+    private let engineQueue = DispatchQueue(label: "com.isaacgrey.audiochunking.engine")
+
     private var isRecording = false
     private var chunkCounter = 0
     private let chunkDurationMs: Int = 120000
-    private var sampleRate: Double = 22050
+    private var sampleRate: Double = 44100
 
     // Interruption state (e.g. incoming phone call). When an interruption begins the
-    // system stops our recorder; we suspend the chunk loop and resume it when the
+    // system stops our engine; we suspend the chunk loop and resume it when the
     // interruption ends rather than letting the chain die silently.
     private var wasInterrupted = false
     // Guards against emitting onLastChunkReady more than once so JS never double-transcribes.
@@ -26,12 +53,6 @@ class AudioChunkingModule: RCTEventEmitter, AVAudioRecorderDelegate {
     // the former without materially delaying the "tell the clinician" failure path.
     private let resumeRetryDelays: [TimeInterval] = [0, 0.3, 0.8, 1.5]
 
-    // Legacy properties (unused with recorder approach)
-    private var audioEngine: AVAudioEngine?
-    private var inputNode: AVAudioInputNode?
-    private var recordingStartTime: TimeInterval = 0
-    private var audioBuffer = Data()
-    private let processingQueue = DispatchQueue(label: "audio.processing", qos: .userInitiated)
     private var preferredInputUid: String?
 
     // MARK: - RCTEventEmitter
@@ -54,6 +75,24 @@ class AudioChunkingModule: RCTEventEmitter, AVAudioRecorderDelegate {
     override init() {
         super.init()
         configureAudioSessionCategory()
+        // Also activate right away — see the note on activateAudioSession's call sites below.
+        // Without this, a chunk boundary reached while backgrounded (a fresh AVAudioRecorder
+        // starting every chunkDurationMs) isn't treated by iOS as a continuation of an
+        // already-running recording: audiomxd rejects it
+        // (CMSUtility_IsAllowedToStartRecording: sessionIsWithinGracePeriodAfterStoppedInBackground
+        // =NO), RunningBoard suspends the whole process a few seconds later, and recording
+        // silently stops until something else happens to wake the app back up. Confirmed via a
+        // device sysdiagnose during a Sidekick Live screen-locked recording that stopped exactly
+        // at the first chunk boundary. This regressed when activation was deferred out of init
+        // (see activateAudioSession below) to stop silencing the user's other audio on launch —
+        // that tradeoff is intentionally reaccepted here: a session that's merely configured but
+        // never activated apparently isn't enough for iOS's background-continuation grace
+        // period, only one that's been active since init.
+        do {
+            try activateAudioSession()
+        } catch {
+            sendEvent(withName: "onDebug", body: "Failed to activate audio session at init: \(error)")
+        }
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(routeDidChange(_:)),
@@ -72,18 +111,21 @@ class AudioChunkingModule: RCTEventEmitter, AVAudioRecorderDelegate {
             name: AVAudioSession.mediaServicesWereResetNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(engineConfigurationChanged(_:)),
+            name: .AVAudioEngineConfigurationChange,
+            object: nil
+        )
     }
 
     deinit {
         NotificationCenter.default.removeObserver(self)
     }
 
-    // Sets the category only — this does not take the audio session from other apps.
-    // Called once at init so getAvailableInputs()/permission UI etc. work before the
-    // first recording starts; actual activation (which does interrupt other audio) is
-    // deferred to activateAudioSession(), called only when a recording is really about
-    // to run. Doing setActive(true) here too (as this module used to) silenced the
-    // user's music the moment the app launched, not when they started recording.
+    // Sets the category only. Called once at init (before activation) so
+    // getAvailableInputs()/permission UI etc. have the right category even if activation
+    // below ever fails.
     private func configureAudioSessionCategory() {
         do {
             try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth])
@@ -92,20 +134,16 @@ class AudioChunkingModule: RCTEventEmitter, AVAudioRecorderDelegate {
         }
     }
 
+    // Called at init (see above — required to keep backgrounded chunk boundaries alive) and
+    // again at actual recording start / interruption resume, where failures need to be caught
+    // and acted on (unlike the best-effort init call, which only logs on failure).
     private func activateAudioSession() throws {
         try AVAudioSession.sharedInstance().setActive(true)
     }
 
-    private func resetModuleState() {
-        isRecording = false
-        chunkCounter = 0
-        wasInterrupted = false
-        lastChunkEmitted = false
-    }
-
     // Emits the terminal onLastChunkReady event at most once per recording session so the
     // JS layer always leaves its "Processing" state, even when the final chunk is missing
-    // (e.g. the recorder was already torn down by an interruption).
+    // (e.g. the engine was already torn down by an interruption).
     private func emitLastChunk(_ payload: [String: Any]) {
         guard !lastChunkEmitted else { return }
         lastChunkEmitted = true
@@ -137,12 +175,15 @@ class AudioChunkingModule: RCTEventEmitter, AVAudioRecorderDelegate {
 
         switch type {
         case .began:
-            // The system has paused/stopped our recorder. Suspend the chunk loop so the
-            // delegate does NOT auto-advance onto a dead session, and flush whatever audio
-            // was captured before the interruption. We resume on .ended.
+            // The system has paused/stopped our engine. Suspend the chunk loop, flush
+            // whatever audio was captured before the interruption as a normal (non-final)
+            // chunk, and wait for .ended to resume.
             guard isRecording, !wasInterrupted else { return }
             wasInterrupted = true
-            recorder?.stop()
+            engineQueue.async { [weak self] in
+                self?.stopEngineTap()
+                self?.finishCurrentChunk(final: false)
+            }
             sendEvent(withName: "onRecordingInterruption", body: ["phase": "began"])
 
         case .ended:
@@ -158,19 +199,19 @@ class AudioChunkingModule: RCTEventEmitter, AVAudioRecorderDelegate {
         }
     }
 
-    // Retries AVAudioSession reactivation after an interruption ends. iOS sometimes refuses
-    // (`!int` / NSOSStatusErrorDomain 560557684, "can't interrupt others") for a brief window
-    // right after a call's audio tears down even in the background; a few short retries
-    // recovers most of those without materially delaying the terminal-failure path for the
-    // rest. `token` guards against acting on a stale attempt superseded by a newer
-    // interruption cycle or an explicit stop.
+    // Retries engine restart after an interruption ends. iOS sometimes refuses to
+    // reactivate (`!int` / NSOSStatusErrorDomain 560557684, "can't interrupt others") for a
+    // brief window right after a call's audio tears down even in the background; a few
+    // short retries recovers most of those without materially delaying the terminal-failure
+    // path for the rest. `token` guards against acting on a stale attempt superseded by a
+    // newer interruption cycle or an explicit stop.
     private func attemptResume(token: Int, attempt: Int) {
         guard token == resumeAttemptToken, isRecording, wasInterrupted else { return }
         do {
             try activateAudioSession()
-            wasInterrupted = false
             reapplyPreferredInput()
-            recordNextChunk()
+            try engineQueue.sync { try self.startEngine() }
+            wasInterrupted = false
             sendEvent(withName: "onDebug", body: "[Interruption] resumed recording (attempt \(attempt + 1))")
             sendEvent(withName: "onRecordingInterruption", body: ["phase": "resumed"])
         } catch {
@@ -194,7 +235,10 @@ class AudioChunkingModule: RCTEventEmitter, AVAudioRecorderDelegate {
     private func failInterruption(reason: String) {
         isRecording = false
         wasInterrupted = false
-        recorder = nil
+        engineQueue.async { [weak self] in
+            self?.stopEngineTap()
+            self?.discardCurrentChunk()
+        }
         emitLastChunk([
             "audioData": "",
             "format": "m4a",
@@ -207,12 +251,32 @@ class AudioChunkingModule: RCTEventEmitter, AVAudioRecorderDelegate {
     @objc private func mediaServicesWereReset(_ notification: Notification) {
         sendEvent(withName: "onDebug", body: "[MediaServicesReset] isRecording=\(isRecording)")
         guard isRecording else { return }
-        // The whole audio engine/session is invalid now (recorder included) — retrying
-        // reactivation isn't meaningful. Reconfigure the category fresh so the *next*
+        // The whole audio engine/session graph is invalid now — retrying in place isn't
+        // meaningful, and Apple's guidance is to rebuild the AVAudioEngine from scratch, not
+        // just reconfigure the session. Reconfigure the category fresh so the *next*
         // recording start (a new AudioChunkingModule session) works.
         resumeAttemptToken += 1
         configureAudioSessionCategory()
         failInterruption(reason: "media_services_reset")
+    }
+
+    // AVAudioEngine's own notification for when its node graph was reconfigured out from
+    // under it (e.g. a Bluetooth device switching sample rate) in a way that didn't also
+    // fire a route-change/interruption notification. The engine keeps running, but the
+    // input's format may now differ from what the tap/converter were built for, so rebuild
+    // both against the current format rather than risk a format-mismatch write failure.
+    @objc private func engineConfigurationChanged(_ notification: Notification) {
+        guard isRecording, !wasInterrupted, let activeEngine = engine else { return }
+        sendEvent(withName: "onDebug", body: "[EngineConfigChange] rebuilding tap for new input format")
+        engineQueue.async { [weak self] in
+            guard let self = self, self.engine === activeEngine else { return }
+            let native = activeEngine.inputNode.outputFormat(forBus: 0)
+            do {
+                try self.rebuildTargetFormat(for: native)
+            } catch {
+                self.sendEvent(withName: "onDebug", body: "[EngineConfigChange] failed to rebuild format: \(error)")
+            }
+        }
     }
 
     private func availableInputsList() -> [[String: String]] {
@@ -285,6 +349,7 @@ class AudioChunkingModule: RCTEventEmitter, AVAudioRecorderDelegate {
 
         AVAudioSession.sharedInstance().requestRecordPermission { granted in
             guard granted else {
+                self.isRecording = false
                 reject("PERMISSION_DENIED", "User denied microphone", nil)
                 return
             }
@@ -315,7 +380,7 @@ class AudioChunkingModule: RCTEventEmitter, AVAudioRecorderDelegate {
                 }
 
                 self.sendEvent(withName: "onDebug", body: "[StartChunked] preferredInputUid=\(self.preferredInputUid ?? "nil")")
-                self.recordNextChunk()
+                try self.engineQueue.sync { try self.startEngine() }
                 DispatchQueue.main.async { resolve(nil) }
             } catch {
                 self.isRecording = false
@@ -334,8 +399,8 @@ class AudioChunkingModule: RCTEventEmitter, AVAudioRecorderDelegate {
         isRecording = false
 
         if wasInterrupted {
-            // The recorder was already torn down by an interruption and will not flush a
-            // final chunk, so stop() would never trigger the delegate. Signal completion
+            // The engine was already torn down by an interruption and will not produce a
+            // final chunk, so tearing it down again would never emit one. Signal completion
             // directly so JS doesn't hang in "Processing" forever.
             wasInterrupted = false
             emitLastChunk([
@@ -348,88 +413,266 @@ class AudioChunkingModule: RCTEventEmitter, AVAudioRecorderDelegate {
             return
         }
 
-        recorder?.stop()
+        // Fire-and-forget, matching the old recorder.stop() behavior: resolve immediately so
+        // JS isn't blocked on the file read, and let onLastChunkReady report completion
+        // whenever the last chunk's base64 encoding actually finishes.
+        engineQueue.async { [weak self] in
+            self?.stopEngineTap()
+            self?.finishCurrentChunk(final: true)
+        }
         resolve(nil)
     }
 
-    // MARK: - Chunking Logic via AVAudioRecorder
-    private func recordNextChunk() {
+    // MARK: - Chunking Logic via AVAudioEngine
+    // Everything below runs only on engineQueue (either dispatched there, or called via
+    // engineQueue.sync from the methods above) so the tap callback thread and the
+    // start/stop/interruption control flow never touch `engine`/`currentFile`/`converter`
+    // concurrently.
+
+    // Builds the mono capture format once a session starts (or restarts, after an
+    // interruption or a native-format change), and a converter if the input's native format
+    // doesn't already match it. The sample rate is kept at whatever the input reports —
+    // not resampled — since this module has always shipped mono AAC and there's no reason
+    // to pay for a resampling pass just to pin a specific rate.
+    private func rebuildTargetFormat(for native: AVAudioFormat) throws {
+        sampleRate = native.sampleRate
+        chunkFrameThreshold = AVAudioFramePosition(native.sampleRate * Double(chunkDurationMs) / 1000.0)
+
+        if native.channelCount == 1 {
+            // Already mono — use the native format exactly as the tap will deliver it,
+            // rather than a separately-constructed AVAudioFormat with the same channel
+            // count/sample rate. Two formats can still differ in channel *layout* even when
+            // count and rate match, which makes AVAudioConverter treat this as a real
+            // conversion with no defined channel correspondence — the same "no error, writes
+            // zero" failure mode as the multi-channel downmix case below, just without a
+            // channel-count change to hint at it.
+            targetFormat = native
+            converter = nil
+            sendEvent(withName: "onDebug", body: "[EngineFormat] native sampleRate=\(native.sampleRate) channels=\(native.channelCount) — using native format directly, no conversion")
+            return
+        }
+
+        guard let target = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: native.sampleRate,
+            channels: 1,
+            interleaved: false
+        ) else {
+            throw NSError(domain: "AudioChunkingModule", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not construct mono capture format"])
+        }
+        targetFormat = target
+        converter = makeDownmixConverter(from: native, to: target)
+        sendEvent(withName: "onDebug", body: "[EngineFormat] native sampleRate=\(native.sampleRate) channels=\(native.channelCount) — downmixing to mono")
+    }
+
+    // AVAudioConverter does not mix channels on a channel-count reduction unless told to —
+    // by default it just remaps/drops channels, which for several real multi-channel input
+    // layouts (including some built-in/USB mics) means every output sample is silently 0.0,
+    // with no error from convert(). `downmix = true` is the documented opt-in to actually
+    // mix the channels together instead.
+    private func makeDownmixConverter(from native: AVAudioFormat, to target: AVAudioFormat) -> AVAudioConverter? {
+        let conv = AVAudioConverter(from: native, to: target)
+        conv?.downmix = true
+        return conv
+    }
+
+    private func openNewChunkFile(format: AVAudioFormat) throws -> AVAudioFile {
         let fileName = "chunk_\(chunkCounter).m4a"
         let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
         try? FileManager.default.removeItem(at: fileURL)
-
         let settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-            AVSampleRateKey: 44_100,
-            AVNumberOfChannelsKey: 1,
+            AVSampleRateKey: format.sampleRate,
+            AVNumberOfChannelsKey: Int(format.channelCount),
             AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
         ]
+        return try AVAudioFile(forWriting: fileURL, settings: settings, commonFormat: format.commonFormat, interleaved: format.isInterleaved)
+    }
+
+    // Starts (or restarts, after an interruption) one continuous capture for the whole
+    // recording session. Must be called on engineQueue.
+    private func startEngine() throws {
+        let newEngine = AVAudioEngine()
+        let input = newEngine.inputNode
+        // prepare() must come before reading the input's format: inputNode.outputFormat(forBus:)
+        // isn't reliably negotiated against the real hardware route until the engine has been
+        // prepared, so reading it earlier can hand back a format that doesn't match what the
+        // tap actually delivers once running — the file (and any downmix converter) then get
+        // built for the wrong channel count/sample rate, silently producing an empty/silent
+        // chunk with no error anywhere, since the write itself still "succeeds".
+        newEngine.prepare()
+        let native = input.outputFormat(forBus: 0)
+        try rebuildTargetFormat(for: native)
+        guard let target = targetFormat else { return }
+
+        currentFile = try openNewChunkFile(format: target)
+        currentFileFrames = 0
+        peakAmplitudeInCurrentChunk = 0
+
+        // format: nil — let the engine hand the tap whatever format the bus is currently
+        // running, rather than pinning one at install time. Pinning crashes when, e.g., a
+        // Bluetooth headset switches into its low-rate HFP "phone call" mode mid-session;
+        // handleCapturedBuffer rebuilds the converter in place if the format drifts.
+        input.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, _ in
+            guard let self = self else { return }
+            self.engineQueue.async {
+                self.handleCapturedBuffer(buffer)
+            }
+        }
+
+        try newEngine.start()
+        engine = newEngine
+    }
+
+    // Must be called on engineQueue.
+    private func stopEngineTap() {
+        engine?.inputNode.removeTap(onBus: 0)
+        engine?.stop()
+        engine = nil
+        converter = nil
+        targetFormat = nil
+    }
+
+    // Drops whatever chunk is currently open without reading/emitting it — used on an
+    // unrecoverable failure where failInterruption already reports the terminal state as
+    // empty, so the (likely incomplete or already-stale) in-progress file isn't useful.
+    // Must be called on engineQueue.
+    private func discardCurrentChunk() {
+        if let url = currentFile?.url {
+            try? FileManager.default.removeItem(at: url)
+        }
+        currentFile = nil
+        currentFileFrames = 0
+    }
+
+    // Must be called on engineQueue. Deliberately never binds `currentFile` to a local
+    // `let` that could outlive this function's call to finishCurrentChunk() below — doing
+    // that was the previous bug: finishCurrentChunk nils the *property*, but a surviving
+    // local reference to the same AVAudioFile kept it alive (and therefore still open,
+    // un-flushed) through the read that follows, so the chunk that ends via rotation (this
+    // path) came back silent while the chunk that ends via stopRecording (which never binds
+    // a local like that) came back fine. Always go through the `currentFile` property
+    // itself so finishCurrentChunk's `currentFile = nil` is genuinely the last strong
+    // reference.
+    private func handleCapturedBuffer(_ buffer: AVAudioPCMBuffer) {
+        guard let target = targetFormat, currentFile != nil else { return }
+
+        let bufferToWrite: AVAudioPCMBuffer
+        if buffer.format == target {
+            bufferToWrite = buffer
+        } else {
+            // The native format changed (e.g. Bluetooth HFP) without a matching
+            // engineConfigurationChanged notification having rebuilt things yet — rebuild
+            // the converter in place rather than drop audio.
+            if converter == nil || converter?.inputFormat != buffer.format {
+                converter = makeDownmixConverter(from: buffer.format, to: target)
+            }
+            guard let conv = converter else { return }
+            let ratio = target.sampleRate / buffer.format.sampleRate
+            guard let outBuffer = AVAudioPCMBuffer(
+                pcmFormat: target,
+                frameCapacity: AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 16
+            ) else { return }
+
+            var consumed = false
+            var conversionError: NSError?
+            let status = conv.convert(to: outBuffer, error: &conversionError) { _, outStatus in
+                if consumed {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                consumed = true
+                outStatus.pointee = .haveData
+                return buffer
+            }
+            guard status != .error else {
+                sendEvent(withName: "onDebug", body: "[CaptureConvert] failed: \(conversionError?.localizedDescription ?? "unknown")")
+                return
+            }
+            bufferToWrite = outBuffer
+        }
+
+        guard bufferToWrite.frameLength > 0 else { return }
+
+        if let samples = bufferToWrite.floatChannelData?[0] {
+            let frameCount = Int(bufferToWrite.frameLength)
+            var localPeak: Float = 0
+            for i in 0..<frameCount {
+                let magnitude = abs(samples[i])
+                if magnitude > localPeak { localPeak = magnitude }
+            }
+            if localPeak > peakAmplitudeInCurrentChunk { peakAmplitudeInCurrentChunk = localPeak }
+        }
 
         do {
-            recorder = try AVAudioRecorder(url: fileURL, settings: settings)
-            recorder?.delegate = self
-            recorder?.record(forDuration: TimeInterval(chunkDurationMs) / 1000.0)
+            try currentFile?.write(from: bufferToWrite)
+            currentFileFrames += AVAudioFramePosition(bufferToWrite.frameLength)
         } catch {
-            sendEvent(withName: "onDebug", body: "Recorder failed to start: \(error)")
-            isRecording = false
+            sendEvent(withName: "onDebug", body: "[CaptureWrite] failed: \(error)")
+            return
+        }
+
+        if currentFileFrames >= chunkFrameThreshold {
+            finishCurrentChunk(final: false)
+            guard let target = targetFormat else { return }
+            currentFile = try? openNewChunkFile(format: target)
+            currentFileFrames = 0
+            peakAmplitudeInCurrentChunk = 0
+            if currentFile == nil {
+                sendEvent(withName: "onDebug", body: "Recorder failed to start: could not open next chunk file")
+                DispatchQueue.main.async { [weak self] in
+                    self?.failInterruption(reason: "chunk_file_open_failed")
+                }
+            }
         }
     }
 
-    func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
-        sendEvent(withName: "onDebug", body: "[ChunkFinished] flag=\(flag) isRecording=\(isRecording) wasInterrupted=\(wasInterrupted) chunk=\(chunkCounter)")
-        guard flag else {
-            sendEvent(withName: "onDebug", body: "Chunk encoding failed (flag=false)")
-            if !isRecording {
-                // Stop was requested but the final chunk failed to encode. Still signal
-                // completion so JS doesn't hang in "Processing".
-                emitLastChunk([
-                    "audioData": "",
-                    "format": "m4a",
-                    "chunkNumber": chunkCounter,
-                    "empty": true
-                ])
-            } else if !wasInterrupted {
-                // Unexpected failure while recording (not an interruption) — keep the loop
-                // alive. While interrupted we wait for the .ended handler to restart it.
-                recordNextChunk()
-            }
-            return
-        }
+    // Closes `currentFile` (if any), reads it back, and emits it as a finished chunk —
+    // onChunkReady if the session is continuing, onLastChunkReady if this is the terminal
+    // chunk. Leaves currentFile nil; the caller reopens the next chunk file if recording
+    // continues. Mirrors the old delegate's completion payload shape exactly so the JS side
+    // needs no changes. Must be called on engineQueue.
+    private func finishCurrentChunk(final: Bool) {
+        guard let url = currentFile?.url else { return }
+        let chunkNumber = chunkCounter
+        // Releasing the *only* strong reference to the AVAudioFile here — not holding a
+        // separate `file` local across the read below — is load-bearing: AVAudioFile only
+        // flushes the AAC encoder's trailing frames and finalizes the container's
+        // duration/headers when it deallocates. Reading the URL's bytes while any reference
+        // to the instance is still alive reads a file that's still open mid-encode: the
+        // earlier peak-amplitude logging confirmed real, non-silent samples were being
+        // written, yet the chunks came back silent — this is why.
+        currentFile = nil
+
+        sendEvent(withName: "onDebug", body: "[ChunkFinished] isRecording=\(isRecording) wasInterrupted=\(wasInterrupted) chunk=\(chunkNumber) peak=\(peakAmplitudeInCurrentChunk)")
+        peakAmplitudeInCurrentChunk = 0
+
         do {
-            let data = try Data(contentsOf: recorder.url)
-            let base64String = data.base64EncodedString()
+            let data = try Data(contentsOf: url)
             let payload: [String: Any] = [
-                "audioData": base64String,
+                "audioData": data.base64EncodedString(),
                 "format": "m4a",
                 "sampleRate": Int(sampleRate),
                 "channels": 1,
                 "bitsPerSample": 16,
-                "chunkNumber": chunkCounter
+                "chunkNumber": chunkNumber
             ]
-            if isRecording {
-                sendEvent(withName: "onChunkReady", body: payload)
-                chunkCounter += 1
-                // Don't start the next chunk while interrupted; the .ended handler
-                // re-activates the session and restarts the loop.
-                if !wasInterrupted {
-                    recordNextChunk()
-                }
-            } else {
+            if final {
                 emitLastChunk(payload)
-                chunkCounter += 1
+            } else {
+                sendEvent(withName: "onChunkReady", body: payload)
             }
         } catch {
             sendEvent(withName: "onDebug", body: "Failed to read chunk file: \(error)")
-            if !isRecording {
-                // Couldn't read the final chunk file, but Stop was requested — don't leave
-                // JS hanging in "Processing".
+            if final {
                 emitLastChunk([
                     "audioData": "",
                     "format": "m4a",
-                    "chunkNumber": chunkCounter,
+                    "chunkNumber": chunkNumber,
                     "empty": true
                 ])
             }
         }
+        chunkCounter += 1
     }
 }
