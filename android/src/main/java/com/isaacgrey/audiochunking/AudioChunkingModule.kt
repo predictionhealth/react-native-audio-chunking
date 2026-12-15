@@ -471,7 +471,7 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
         putBoolean("empty", true)
     }
 
-    private fun recordNextChunk() = synchronized(chunkLock) {
+    private fun recordNextChunk(): Unit = synchronized(chunkLock) {
         if (!isRecording || wasInterrupted) return@synchronized
 
         val fileName = "chunk_${chunkCounter}.m4a"
