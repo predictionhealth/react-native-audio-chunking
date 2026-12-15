@@ -27,6 +27,13 @@ class AudioChunkingModule: RCTEventEmitter {
     // from Datadog (peak≈0) instead of only discoverable by downloading and playing the file.
     private var peakAmplitudeInCurrentChunk: Float = 0
     private var chunkFrameThreshold: AVAudioFramePosition = 0
+    // Consecutive chunk-file write failures (reset on any success). A single transient
+    // write error shouldn't tear down a live recording, but a sustained run means audio is
+    // being silently dropped while the UI still shows recording in progress — once it crosses
+    // the threshold below we escalate via failInterruption so the clinician is told.
+    private var consecutiveWriteFailures = 0
+    // ~1.5s of continuous dropped audio at ~10 buffers/sec before we give up and escalate.
+    private let maxConsecutiveWriteFailures = 15
     // Serializes every read/write of the properties above: the tap delivers buffers on a
     // dedicated thread, while start/stop/interruption/config-change handling runs on the
     // main thread. Without this, a route change could rotate the chunk file out from under
@@ -261,20 +268,31 @@ class AudioChunkingModule: RCTEventEmitter {
     }
 
     // AVAudioEngine's own notification for when its node graph was reconfigured out from
-    // under it (e.g. a Bluetooth device switching sample rate) in a way that didn't also
-    // fire a route-change/interruption notification. The engine keeps running, but the
-    // input's format may now differ from what the tap/converter were built for, so rebuild
-    // both against the current format rather than risk a format-mismatch write failure.
+    // under it (e.g. a Bluetooth device switching sample rate, or a route change that doesn't
+    // also fire an interruption). Contrary to what you might expect, the engine does NOT keep
+    // running: AVAudioEngine stops itself on a configuration change (isRunning becomes false)
+    // and will not resume on its own, and the installed tap stops delivering buffers. So the
+    // only correct recovery is to rebuild: flush whatever we captured before the change, tear
+    // down the now-dead engine/tap, and start a fresh engine against the new hardware format.
     @objc private func engineConfigurationChanged(_ notification: Notification) {
         guard isRecording, !wasInterrupted, let activeEngine = engine else { return }
-        sendEvent(withName: "onDebug", body: "[EngineConfigChange] rebuilding tap for new input format")
+        sendEvent(withName: "onDebug", body: "[EngineConfigChange] engine stopped by config change — restarting against new format")
         engineQueue.async { [weak self] in
             guard let self = self, self.engine === activeEngine else { return }
-            let native = activeEngine.inputNode.outputFormat(forBus: 0)
+            // Flush the audio captured before the change as a normal (non-final) chunk so it
+            // isn't lost, then rebuild from scratch. startEngine() re-reads the (new) native
+            // format, rebuilds targetFormat/converter, opens a fresh chunk file in that format,
+            // installs a new tap, and starts — so it both fixes the stopped engine and avoids
+            // the stale-file format mismatch that would otherwise stall chunk rotation.
+            self.finishCurrentChunk(final: false)
+            self.stopEngineTap()
             do {
-                try self.rebuildTargetFormat(for: native)
+                try self.startEngine()
             } catch {
-                self.sendEvent(withName: "onDebug", body: "[EngineConfigChange] failed to rebuild format: \(error)")
+                self.sendEvent(withName: "onDebug", body: "[EngineConfigChange] failed to restart engine: \(error)")
+                DispatchQueue.main.async { [weak self] in
+                    self?.failInterruption(reason: "engine_config_restart_failed")
+                }
             }
         }
     }
@@ -343,9 +361,23 @@ class AudioChunkingModule: RCTEventEmitter {
             return
         }
         isRecording = true
-        chunkCounter = 0
         wasInterrupted = false
-        lastChunkEmitted = false
+        // chunkCounter / lastChunkEmitted / consecutiveWriteFailures live in the engineQueue
+        // domain (finishCurrentChunk and handleCapturedBuffer own them). Reset them ON
+        // engineQueue rather than here on the module queue: a session that was just Stopped has
+        // a finishCurrentChunk(final: true) still queued on engineQueue (reading + base64-encoding
+        // a 2-minute chunk takes a while), and because engineQueue is serial this reset lands
+        // AFTER it. That ordering is what prevents the Stop-then-Start race where the old
+        // session's terminal emit would otherwise set lastChunkEmitted back to true and bump
+        // chunkCounter after a new session cleared them — mis-numbering the new session's chunks
+        // and permanently suppressing its real onLastChunkReady. Scheduled unconditionally (before
+        // the async permission request) so it runs regardless of how this start resolves.
+        engineQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.chunkCounter = 0
+            self.lastChunkEmitted = false
+            self.consecutiveWriteFailures = 0
+        }
 
         AVAudioSession.sharedInstance().requestRecordPermission { granted in
             guard granted else {
@@ -520,7 +552,19 @@ class AudioChunkingModule: RCTEventEmitter {
             }
         }
 
-        try newEngine.start()
+        do {
+            try newEngine.start()
+        } catch {
+            // start() failed after we already installed the tap and opened the chunk file, but
+            // before `engine` was assigned — so stopEngineTap() (which works off the `engine`
+            // property) can't reach this one. Release deterministically here instead of leaning
+            // on ARC to tear down the un-referenced engine and leaving currentFile open until the
+            // next retry overwrites it.
+            newEngine.inputNode.removeTap(onBus: 0)
+            newEngine.stop()
+            discardCurrentChunk()
+            throw error
+        }
         engine = newEngine
     }
 
@@ -607,8 +651,19 @@ class AudioChunkingModule: RCTEventEmitter {
         do {
             try currentFile?.write(from: bufferToWrite)
             currentFileFrames += AVAudioFramePosition(bufferToWrite.frameLength)
+            consecutiveWriteFailures = 0
         } catch {
-            sendEvent(withName: "onDebug", body: "[CaptureWrite] failed: \(error)")
+            consecutiveWriteFailures += 1
+            sendEvent(withName: "onDebug", body: "[CaptureWrite] failed (\(consecutiveWriteFailures)/\(maxConsecutiveWriteFailures)): \(error)")
+            if consecutiveWriteFailures >= maxConsecutiveWriteFailures {
+                // Reset so buffers already queued behind us (the tap keeps firing until the
+                // main-thread failInterruption gets back here to nil out currentFile) don't
+                // each dispatch another redundant escalation.
+                consecutiveWriteFailures = 0
+                DispatchQueue.main.async { [weak self] in
+                    self?.failInterruption(reason: "chunk_write_failed")
+                }
+            }
             return
         }
 
@@ -633,7 +688,23 @@ class AudioChunkingModule: RCTEventEmitter {
     // continues. Mirrors the old delegate's completion payload shape exactly so the JS side
     // needs no changes. Must be called on engineQueue.
     private func finishCurrentChunk(final: Bool) {
-        guard let url = currentFile?.url else { return }
+        guard let url = currentFile?.url else {
+            // No open file to flush. For a terminal call we must still emit something, or JS
+            // waits on onLastChunkReady forever and hangs in "Processing". Every path that
+            // reaches here with nil currentFile today is already covered elsewhere (failInterruption,
+            // or stopRecording's wasInterrupted fast path), but keep this as the explicit
+            // invariant that final always emits — emitLastChunk is idempotent, so it can't
+            // double-fire alongside those. Harmless to skip for a non-final rotation.
+            if final {
+                emitLastChunk([
+                    "audioData": "",
+                    "format": "m4a",
+                    "chunkNumber": chunkCounter,
+                    "empty": true
+                ])
+            }
+            return
+        }
         let chunkNumber = chunkCounter
         // Releasing the *only* strong reference to the AVAudioFile here — not holding a
         // separate `file` local across the read below — is load-bearing: AVAudioFile only
