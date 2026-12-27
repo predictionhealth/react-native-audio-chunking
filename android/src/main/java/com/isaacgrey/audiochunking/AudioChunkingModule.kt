@@ -398,9 +398,10 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
                 if (isRecording && wasInterrupted) {
                     focusLossToken++
                     wasInterrupted = false
-                    recordNextChunk()
-                    sendEvent("onRecordingInterruption", Arguments.createMap().apply { putString("phase", "resumed") })
-                    sendDebugEvent("[Interruption] resumed recording")
+                    if (recordNextChunkOrFail()) {
+                        sendEvent("onRecordingInterruption", Arguments.createMap().apply { putString("phase", "resumed") })
+                        sendDebugEvent("[Interruption] resumed recording")
+                    }
                 }
             }
         }
@@ -429,9 +430,10 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
                     val result = requestAudioFocus()
                     if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                         wasInterrupted = false
-                        recordNextChunk()
-                        sendEvent("onRecordingInterruption", Arguments.createMap().apply { putString("phase", "resumed") })
-                        sendDebugEvent("[Interruption] resumed recording (focus reacquired, attempt ${attempt + 1})")
+                        if (recordNextChunkOrFail()) {
+                            sendEvent("onRecordingInterruption", Arguments.createMap().apply { putString("phase", "resumed") })
+                            sendDebugEvent("[Interruption] resumed recording (focus reacquired, attempt ${attempt + 1})")
+                        }
                     } else if (attempt + 1 < focusReacquireDelaysMs.size) {
                         attemptFocusReacquire(token, attempt + 1)
                     } else {
@@ -471,6 +473,23 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
         putBoolean("empty", true)
     }
 
+    // For restarts in a session that is already running (chunk timer, focus regained). They have
+    // no promise to reject, so a recorder that can't start ends the session through
+    // failInterruption instead of recording nothing (or crashing the timer thread).
+    private fun recordNextChunkOrFail(): Boolean {
+        try {
+            recordNextChunk()
+            return true
+        } catch (e: Exception) {
+            sendDebugEvent("Recorder failed to start: $e")
+            releaseRecordingResources()
+            stopBluetoothScoIfStarted()
+            failInterruption("recorder_start_failed")
+            return false
+        }
+    }
+
+    // Throws if the recorder can't be created or doesn't start.
     private fun recordNextChunk(): Unit = synchronized(chunkLock) {
         if (!isRecording || wasInterrupted) return@synchronized
 
@@ -512,10 +531,9 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
 
         if (ar.state != AudioRecord.STATE_INITIALIZED) {
             ar.release()
-            sendDebugEvent("AudioRecord failed to initialize")
-            isRecording = false
-            return@synchronized
+            throw IllegalStateException("AudioRecord failed to initialize")
         }
+        audioRecord = ar
 
         val codecFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, SAMPLE_RATE, 1).apply {
             setInteger(MediaFormat.KEY_BIT_RATE, BIT_RATE)
@@ -526,17 +544,21 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
             configure(codecFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             start()
         }
+        mediaCodec = codec
 
         val muxer = MediaMuxer(currentChunkFile!!.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
-        audioRecord = ar
-        mediaCodec = codec
         mediaMuxer = muxer
         muxerTrackIndex = -1
         stopChunkRequested = false
 
         ar.startRecording()
         sendDebugEvent("recordNextChunk: AudioRecord started, recordingState=${ar.recordingState} (RECORDING=3) chunk=$chunkCounter")
+        // startRecording() doesn't throw when the system refuses the microphone.
+        if (ar.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            releaseRecordingResources()
+            throw IllegalStateException("AudioRecord did not start")
+        }
         recordingThread = Thread { runRecordingLoop(ar, codec, muxer) }.also { it.start() }
 
         chunkTimer = Timer()
@@ -545,7 +567,7 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
                 synchronized(chunkLock) {
                     if (isRecording && !wasInterrupted) {
                         finishCurrentChunk(isLast = false)
-                        recordNextChunk()
+                        recordNextChunkOrFail()
                     }
                 }
             }
