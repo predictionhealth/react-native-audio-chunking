@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import UIKit
 import React
 
 @objc(AudioChunkingModule)
@@ -62,6 +63,8 @@ class AudioChunkingModule: RCTEventEmitter {
 
     private var preferredInputUid: String?
 
+    private let lockScreenPlayer = LockScreenPlayer()
+
     // MARK: - RCTEventEmitter
     @objc
     override static func requiresMainQueueSetup() -> Bool {
@@ -70,7 +73,7 @@ class AudioChunkingModule: RCTEventEmitter {
 
     @objc
     override func supportedEvents() -> [String]! {
-        return ["onChunkReady", "onLastChunkReady", "onDebug", "onAudioRouteChange", "onRecordingInterruption"]
+        return ["onChunkReady", "onLastChunkReady", "onDebug", "onAudioRouteChange", "onRecordingInterruption", "onRemoteStop"]
     }
 
     @objc
@@ -100,6 +103,9 @@ class AudioChunkingModule: RCTEventEmitter {
         } catch {
             sendEvent(withName: "onDebug", body: "Failed to activate audio session at init: \(error)")
         }
+        lockScreenPlayer.onStop = { [weak self] in
+            self?.stopFromLockScreen()
+        }
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(routeDidChange(_:)),
@@ -128,6 +134,10 @@ class AudioChunkingModule: RCTEventEmitter {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+        // The player belongs to the app, not to this instance, so a JS reload mid-recording
+        // would otherwise leave "Sidekick is recording" on the lock screen.
+        let player = lockScreenPlayer
+        DispatchQueue.main.async { player.hide() }
     }
 
     // Sets the category only. Called once at init (before activation) so
@@ -191,6 +201,7 @@ class AudioChunkingModule: RCTEventEmitter {
                 self?.stopEngineTap()
                 self?.finishCurrentChunk(final: false)
             }
+            updateLockScreenPlayer()
             sendEvent(withName: "onRecordingInterruption", body: ["phase": "began"])
 
         case .ended:
@@ -219,6 +230,7 @@ class AudioChunkingModule: RCTEventEmitter {
             reapplyPreferredInput()
             try engineQueue.sync { try self.startEngine() }
             wasInterrupted = false
+            updateLockScreenPlayer()
             sendEvent(withName: "onDebug", body: "[Interruption] resumed recording (attempt \(attempt + 1))")
             sendEvent(withName: "onRecordingInterruption", body: ["phase": "resumed"])
         } catch {
@@ -242,6 +254,7 @@ class AudioChunkingModule: RCTEventEmitter {
     private func failInterruption(reason: String) {
         isRecording = false
         wasInterrupted = false
+        updateLockScreenPlayer()
         engineQueue.async { [weak self] in
             self?.stopEngineTap()
             self?.discardCurrentChunk()
@@ -382,6 +395,7 @@ class AudioChunkingModule: RCTEventEmitter {
         AVAudioSession.sharedInstance().requestRecordPermission { granted in
             guard granted else {
                 self.isRecording = false
+                self.updateLockScreenPlayer()
                 reject("PERMISSION_DENIED", "User denied microphone", nil)
                 return
             }
@@ -413,9 +427,11 @@ class AudioChunkingModule: RCTEventEmitter {
 
                 self.sendEvent(withName: "onDebug", body: "[StartChunked] preferredInputUid=\(self.preferredInputUid ?? "nil")")
                 try self.engineQueue.sync { try self.startEngine() }
+                self.updateLockScreenPlayer()
                 DispatchQueue.main.async { resolve(nil) }
             } catch {
                 self.isRecording = false
+                self.updateLockScreenPlayer()
                 reject("AUDIO_SETUP_FAILED", error.localizedDescription, error)
             }
         }
@@ -424,11 +440,15 @@ class AudioChunkingModule: RCTEventEmitter {
     @objc(stopRecording:rejecter:)
     func stopRecording(_ resolve: @escaping RCTPromiseResolveBlock,
                        rejecter reject: @escaping RCTPromiseRejectBlock) {
-        guard isRecording else {
-            resolve(nil)
-            return
-        }
+        endRecording()
+        resolve(nil)
+    }
+
+    // Shared by stopRecording() and the lock screen stop. Does nothing if not recording.
+    private func endRecording() {
+        guard isRecording else { return }
         isRecording = false
+        updateLockScreenPlayer()
 
         if wasInterrupted {
             // The engine was already torn down by an interruption and will not produce a
@@ -441,18 +461,55 @@ class AudioChunkingModule: RCTEventEmitter {
                 "chunkNumber": chunkCounter,
                 "empty": true
             ])
-            resolve(nil)
             return
         }
 
-        // Fire-and-forget, matching the old recorder.stop() behavior: resolve immediately so
+        // Fire-and-forget, matching the old recorder.stop() behavior: return immediately so
         // JS isn't blocked on the file read, and let onLastChunkReady report completion
         // whenever the last chunk's base64 encoding actually finishes.
         engineQueue.async { [weak self] in
             self?.stopEngineTap()
             self?.finishCurrentChunk(final: true)
         }
-        resolve(nil)
+    }
+
+    // MARK: - Lock Screen Stop
+    // Makes the player match the recorder. Call after any change to isRecording or
+    // wasInterrupted. It reads both on the main thread, so the last call always wins.
+    private func updateLockScreenPlayer() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if self.isRecording {
+                self.lockScreenPlayer.show(isPaused: self.wasInterrupted)
+            } else {
+                self.lockScreenPlayer.hide()
+            }
+        }
+    }
+
+    // Stops capture here instead of waiting for JS, so the press works even if JS is slow or
+    // isn't listening. onRemoteStop goes out before the final onLastChunkReady, so JS can run
+    // its usual stop steps first; its own stopRecording() call then does nothing.
+    private func stopFromLockScreen() {
+        guard isRecording else { return }
+        requestTimeToFinish()
+        sendEvent(withName: "onDebug", body: "[RemoteStop] wasInterrupted=\(wasInterrupted)")
+        sendEvent(withName: "onRemoteStop", body: nil)
+        endRecording()
+    }
+
+    // Recording is what keeps the app running while the phone is locked, so iOS may suspend it
+    // as soon as capture stops. Ask for time so JS can save and upload the last chunk. iOS
+    // gives about 30 seconds and kills apps that overrun it, so hand it back before then.
+    private func requestTimeToFinish() {
+        var task = UIBackgroundTaskIdentifier.invalid
+        let end = {
+            guard task != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(task)
+            task = .invalid
+        }
+        task = UIApplication.shared.beginBackgroundTask(withName: "FinishRecording", expirationHandler: end)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25, execute: end)
     }
 
     // MARK: - Chunking Logic via AVAudioEngine

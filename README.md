@@ -78,6 +78,11 @@ eventEmitter.addListener("onRecordingInterruption", (event) => {
   // fired with its terminal chunk)
 });
 
+eventEmitter.addListener("onRemoteStop", () => {
+  // iOS only: the user pressed Stop on the lock screen. Recording has already
+  // ended, so run the same steps your own Stop button runs.
+});
+
 // Start recording
 await AudioChunkingModule.startChunkedRecording();
 
@@ -135,7 +140,7 @@ Emitted when a chunk is completed (except the last one).
 
 #### `onLastChunkReady`
 
-Emitted exactly once per recording session, as the terminal signal that recording has fully ended — whether because `stopRecording()` was called, or because an interruption couldn't be recovered from (see `onRecordingInterruption` below) and the module gave up on its own. Always listen for this event to know when it's safe to stop waiting on more audio for a session, rather than inferring it from `stopRecording()`'s promise resolving.
+Emitted exactly once per recording session, as the terminal signal that recording has fully ended — whether because `stopRecording()` was called, because the user pressed Stop on the lock screen (see `onRemoteStop` below), or because an interruption couldn't be recovered from (see `onRecordingInterruption` below) and the module gave up on its own. Always listen for this event to know when it's safe to stop waiting on more audio for a session, rather than inferring it from `stopRecording()`'s promise resolving.
 
 **Payload:** Same as `onChunkReady` when real audio was captured. If recording ended with nothing left to flush (e.g. an unrecoverable interruption with no in-progress chunk, or the final chunk's file couldn't be read), the payload is an empty marker instead:
 
@@ -189,9 +194,29 @@ Emitted for the lifecycle of an audio-session interruption — a phone call, ano
 - **`resumed`** — the module reactivated the session and recording continued automatically. No action needed.
 - **`failed`** — the module could not recover (e.g. iOS's `AVAudioSession.setActive(true)` kept failing after a call ended, or Android couldn't reacquire audio focus after another app took it permanently). The recording has been stopped: `isRecording` is corrected internally and `onLastChunkReady` has already fired (or fires immediately after) with its terminal chunk. `reason` is a short machine-readable string, e.g. `"media_services_reset"`, `"audio_focus_loss_permanent"`, or the underlying native error description. Callers should treat this as the recording having ended and surface it to the user — nothing will resume on its own after `failed`.
 
+#### `onRemoteStop` (iOS only)
+
+Emitted when the user presses Stop on the lock screen player (see [Lock screen player](#lock-screen-player)). It isn't emitted when you call `stopRecording()` yourself.
+
+The recording has already ended by the time you get this event, and `onLastChunkReady` always comes after it. Run the same steps your own Stop button runs; calling `stopRecording()` again does nothing.
+
+After the press, iOS keeps the app running for up to 25 seconds, so save and upload the last chunk right away.
+
+**Payload:** none
+
 ## Platform Differences
 
 ### iOS
+
+#### Lock screen player
+
+While recording, iOS shows a player titled "Sidekick is recording" on the lock screen and in Control Center. Its Stop button ends the recording without unlocking the phone. The title changes to "Sidekick is paused" during an interruption. When recording ends, iOS shows "Not Playing" there until the screen next turns off.
+
+- Every recording shows it; there's nothing to turn on.
+- It shows the Prompt logo (`ios/PromptLogo.png`) where music apps show album art. iOS shows it small or full size: tapping it switches, and the phone remembers the choice for every app. The module can't set it.
+- Pause and play/pause presses from headphones or a car are ignored, so they can't end a recording by accident.
+
+#### Recording
 
 - Uses `AVAudioRecorder` for recording
 - Audio session management handled automatically
