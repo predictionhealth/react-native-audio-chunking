@@ -79,8 +79,8 @@ eventEmitter.addListener("onRecordingInterruption", (event) => {
 });
 
 eventEmitter.addListener("onRemoteStop", () => {
-  // iOS only: the user pressed Stop on the lock screen. Recording has already
-  // ended, so run the same steps your own Stop button runs.
+  // The user pressed Stop on the lock screen. Recording has already ended, so
+  // run the same steps your own Stop button runs.
 });
 
 // Start recording
@@ -107,7 +107,8 @@ Starts recording audio with automatic chunking. Each chunk will be 120 seconds l
 **Throws:**
 
 - `PERMISSION_DENIED` - If microphone permission is not granted
-- `AUDIO_SETUP_FAILED` - If audio setup fails
+- `AUDIO_SETUP_FAILED` - If audio setup fails, or Android won't start the recording service (e.g. the app isn't open)
+- `RECORDING_CANCELLED` (Android) - If `stopRecording()` is called before recording begins
 
 #### `stopRecording(): Promise<void>`
 
@@ -118,6 +119,10 @@ Stops recording and finalizes the last chunk.
 **Throws:**
 
 - `AUDIO_TEARDOWN_FAILED` - If audio teardown fails
+
+#### `hideRecordingNotification(): Promise<void>` (Android only)
+
+Removes the [recording notification](#recording-notification). Call it once you've saved and uploaded the last chunk. It does nothing while recording. If you never call it, the notification goes away 60 seconds after the recording ends.
 
 ### Events
 
@@ -194,13 +199,13 @@ Emitted for the lifecycle of an audio-session interruption — a phone call, ano
 - **`resumed`** — the module reactivated the session and recording continued automatically. No action needed.
 - **`failed`** — the module could not recover (e.g. iOS's `AVAudioSession.setActive(true)` kept failing after a call ended, or Android couldn't reacquire audio focus after another app took it permanently). The recording has been stopped: `isRecording` is corrected internally and `onLastChunkReady` has already fired (or fires immediately after) with its terminal chunk. `reason` is a short machine-readable string, e.g. `"media_services_reset"`, `"audio_focus_loss_permanent"`, or the underlying native error description. Callers should treat this as the recording having ended and surface it to the user — nothing will resume on its own after `failed`.
 
-#### `onRemoteStop` (iOS only)
+#### `onRemoteStop`
 
-Emitted when the user presses Stop on the lock screen player (see [Lock screen player](#lock-screen-player)). It isn't emitted when you call `stopRecording()` yourself.
+Emitted when the user presses Stop on the lock screen player on iOS (see [Lock screen player](#lock-screen-player)) or the recording notification on Android (see [Recording notification](#recording-notification)). It isn't emitted when you call `stopRecording()` yourself.
 
 The recording has already ended by the time you get this event, and `onLastChunkReady` always comes after it. Run the same steps your own Stop button runs; calling `stopRecording()` again does nothing.
 
-After the press, iOS keeps the app running for up to 25 seconds, so save and upload the last chunk right away.
+After the press, iOS keeps the app running for up to 25 seconds and Android for up to 60, so save and upload the last chunk right away.
 
 **Payload:** none
 
@@ -223,6 +228,17 @@ While recording, iOS shows a player titled "Sidekick is recording" on the lock s
 - Temporary files stored in app's temporary directory
 
 ### Android
+
+#### Recording notification
+
+While recording, the module runs a microphone foreground service, which Android needs to keep the microphone working in the background. Its notification, "Sidekick is recording", has a Stop button that ends the recording without unlocking the phone. The title changes to "Sidekick is paused" during an interruption, and to "Saving your recording" (with no button) after recording ends, until you call `hideRecordingNotification()`.
+
+- Every recording shows it; there's nothing to turn on. Don't run your own foreground service as well.
+- Android 13+ hides it until the user allows notifications, so request `POST_NOTIFICATIONS` before recording. Recording works either way.
+- Users can hide an app's notifications on the lock screen in their phone's settings. The module can't override that.
+- The module's manifest declares the service and its permissions. Google Play asks you to declare the `microphone` foreground service type.
+
+#### Recording
 
 - Uses `MediaRecorder` for recording
 - Permission checking handled automatically
