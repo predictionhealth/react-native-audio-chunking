@@ -108,7 +108,7 @@ Starts recording audio with automatic chunking. Each chunk will be 120 seconds l
 
 - `PERMISSION_DENIED` - If microphone permission is not granted
 - `AUDIO_SETUP_FAILED` - If audio setup fails, or Android won't start the recording service (e.g. the app isn't open)
-- `RECORDING_CANCELLED` (Android) - If `stopRecording()` is called before recording begins
+- `RECORDING_CANCELLED` - If `stopRecording()` is called before recording begins
 
 #### `stopRecording(): Promise<void>`
 
@@ -197,7 +197,7 @@ Emitted for the lifecycle of an audio-session interruption — a phone call, ano
 
 - **`began`** — the system took the microphone. Recording is paused; the module is retrying on its own.
 - **`resumed`** — the module reactivated the session and recording continued automatically. No action needed.
-- **`failed`** — the module could not recover (e.g. iOS's `AVAudioSession.setActive(true)` kept failing after a call ended, or Android couldn't reacquire audio focus after another app took it permanently). The recording has been stopped: `isRecording` is corrected internally and `onLastChunkReady` has already fired (or fires immediately after) with its terminal chunk. `reason` is a short machine-readable string, e.g. `"media_services_reset"`, `"audio_focus_loss_permanent"`, or the underlying native error description. Callers should treat this as the recording having ended and surface it to the user — nothing will resume on its own after `failed`.
+- **`failed`** — the module could not recover (e.g. iOS's `AVAudioSession.setActive(true)` kept failing after a call ended, or Android couldn't reacquire audio focus after another app took it permanently). The recording has been stopped: `isRecording` is corrected internally and `onLastChunkReady` has already fired (or fires immediately after) with its terminal chunk. `reason` is a short machine-readable string, e.g. `"media_services_reset"`, `"audio_focus_loss_permanent"`, `"recorder_start_failed"` (Android couldn't reopen the microphone after an interruption or between chunks), or the underlying native error description. Callers should treat this as the recording having ended and surface it to the user — nothing will resume on its own after `failed`.
 
 #### `onRemoteStop`
 

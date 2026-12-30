@@ -28,7 +28,6 @@ import com.facebook.react.bridge.*
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import java.io.File
 import java.util.*
-import java.util.concurrent.atomic.AtomicBoolean
 
 class AudioChunkingModule(reactContext: ReactApplicationContext) :
     ReactContextBaseJavaModule(reactContext), LifecycleEventListener {
@@ -56,6 +55,8 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
     private var selectedDeviceId: Int? = null
     private var bluetoothScoStarted = false
     private var scoReceiver: BroadcastReceiver? = null
+    // Set only while a start is waiting for Bluetooth to connect. Cancels it and rejects its promise.
+    private var cancelScoWait: (() -> Unit)? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
     // Interruption state (e.g. incoming phone call, signalled on Android via audio
@@ -130,8 +131,8 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
             recordingThread?.join(3000)
             recordingThread = null
             releaseRecordingResources()
+            cancelScoWait?.invoke()
             stopBluetoothScoIfStarted()
-            unregisterScoReceiver()
             abandonAudioFocus()
             hideNotificationIfNotRecording()
         }
@@ -197,11 +198,16 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
         if (ActivityCompat.checkSelfPermission(reactApplicationContext, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             promise.reject("PERMISSION_DENIED", "User denied microphone permission"); return
         }
-        isRecording = true
-        val session = ++recordingSession
-        chunkCounter = 0
-        wasInterrupted = false
-        lastChunkEmitted = false
+        // Wait for a notification stop that's still flushing on the focus thread, so it can't
+        // overwrite the new session's state.
+        val session = synchronized(chunkLock) {
+            isRecording = true
+            chunkCounter = 0
+            wasInterrupted = false
+            lastChunkEmitted = false
+            currentChunkFile = null
+            ++recordingSession
+        }
         // The microphone has to wait for the service: without it, Android feeds the recorder
         // silence as soon as the phone is locked.
         mainHandler.post {
@@ -217,46 +223,52 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
         }
     }
 
+    // Holds the lock throughout, so a stop lands either before this (and cancels the start) or after
+    // it (and ends the recording or the Bluetooth wait it began).
     private fun beginRecording(session: Int, serviceError: Exception?, promise: Promise) {
-        if (!isRecording || session != recordingSession) {
-            hideNotificationIfNotRecording()
-            promise.reject("RECORDING_CANCELLED", "Stopped before recording began")
-            return
-        }
-        if (serviceError != null) {
-            failStart(promise, serviceError)
-            return
-        }
-        try {
-            requestAudioFocus()
-
-            val isBtScoDevice = selectedDeviceId?.let { id ->
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    val audioManager = reactApplicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                    val device = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { it.id == id }
-                    sendDebugEvent("startChunkedRecording: selectedDeviceId=$id name=${device?.productName} type=${device?.type?.let { audioDeviceTypeToString(it) } ?: "null"}")
-                    device?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-                } else false
-            } ?: run {
-                sendDebugEvent("startChunkedRecording: no preferred device, using default mic")
-                false
+        synchronized(chunkLock) {
+            if (!isRecording || session != recordingSession) {
+                hideNotificationIfNotRecording()
+                promise.reject("RECORDING_CANCELLED", "Stopped before recording began")
+                return
             }
-
-            if (isBtScoDevice) {
-                sendDebugEvent("Bluetooth SCO device — must call startBluetoothSco() before AudioRecord")
-                startBluetoothScoAndRecord(promise)
-            } else {
-                sendDebugEvent("startChunkedRecording: non-SCO path, starting directly")
-                recordNextChunk()
-                promise.resolve(null)
+            if (serviceError != null) {
+                failStart(promise, serviceError)
+                return
             }
-        } catch (e: Exception) {
-            failStart(promise, e)
+            try {
+                requestAudioFocus()
+
+                val isBtScoDevice = selectedDeviceId?.let { id ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        val audioManager = reactApplicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                        val device = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { it.id == id }
+                        sendDebugEvent("startChunkedRecording: selectedDeviceId=$id name=${device?.productName} type=${device?.type?.let { audioDeviceTypeToString(it) } ?: "null"}")
+                        device?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                    } else false
+                } ?: run {
+                    sendDebugEvent("startChunkedRecording: no preferred device, using default mic")
+                    false
+                }
+
+                if (isBtScoDevice) {
+                    sendDebugEvent("Bluetooth SCO device — must call startBluetoothSco() before AudioRecord")
+                    startBluetoothScoAndRecord(session, promise)
+                } else {
+                    sendDebugEvent("startChunkedRecording: non-SCO path, starting directly")
+                    recordNextChunk()
+                    promise.resolve(null)
+                }
+            } catch (e: Exception) {
+                failStart(promise, e)
+            }
         }
     }
 
     private fun failStart(promise: Promise, error: Exception) {
         isRecording = false
+        unregisterScoReceiver()
+        stopBluetoothScoIfStarted()
         abandonAudioFocus()
         hideNotificationIfNotRecording()
         promise.reject("AUDIO_SETUP_FAILED", error.message, error)
@@ -282,6 +294,7 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
             chunkTimer?.cancel()
             chunkTimer = null
             syncNotification()
+            cancelScoWait?.invoke()
             if (wasInterrupted) {
                 // The recorder was already torn down by an interruption, so there's no
                 // live chunk to flush. Signal completion directly so JS doesn't hang in
@@ -291,9 +304,11 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
             } else {
                 finishCurrentChunk(isLast = true)
             }
+            // Still under the lock, so a start waiting on it can't have its own Bluetooth
+            // connection or audio focus released here.
+            stopBluetoothScoIfStarted()
+            abandonAudioFocus()
         }
-        stopBluetoothScoIfStarted()
-        abandonAudioFocus()
     }
 
     // MARK: - Recording notification
@@ -340,23 +355,45 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
         }
     }
 
-    private fun startBluetoothScoAndRecord(promise: Promise) {
+    // Must be called holding chunkLock.
+    private fun startBluetoothScoAndRecord(session: Int, promise: Promise) {
         val audioManager = reactApplicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        val promiseSettled = AtomicBoolean(false)
+        var settled = false
+        lateinit var timeoutRunnable: Runnable
 
-        fun settleOnce(block: () -> Unit) {
-            if (promiseSettled.compareAndSet(false, true)) block()
+        // Ends the wait. Connecting, timing out and cancelling can race; only the first one counts.
+        fun settleOnce(block: () -> Unit) = synchronized(chunkLock) {
+            if (!settled) {
+                settled = true
+                cancelScoWait = null
+                mainHandler.removeCallbacks(timeoutRunnable)
+                unregisterScoReceiver()
+                block()
+            }
         }
 
-        val timeoutRunnable = Runnable {
-            sendDebugEvent("BT SCO connect timeout after ${BT_SCO_CONNECT_TIMEOUT_MS}ms — proceeding anyway")
-            unregisterScoReceiver()
-            settleOnce {
+        fun cancelStart() {
+            hideNotificationIfNotRecording()
+            promise.reject("RECORDING_CANCELLED", "Stopped before recording began")
+        }
+
+        fun record() = settleOnce {
+            if (!isRecording || session != recordingSession) {
+                cancelStart()
+            } else {
                 try {
-                    if (isRecording) { recordNextChunk(); promise.resolve(null) }
-                    else { promise.reject("RECORDING_CANCELLED", "Cancelled before SCO connected") }
-                } catch (e: Exception) { failStart(promise, e) }
+                    // Regaining audio focus during the wait may have started the recorder already.
+                    if (recordingThread == null) recordNextChunk()
+                    promise.resolve(null)
+                } catch (e: Exception) {
+                    failStart(promise, e)
+                }
             }
+        }
+
+        timeoutRunnable = Runnable {
+            sendDebugEvent("BT SCO connect timeout after ${BT_SCO_CONNECT_TIMEOUT_MS}ms — proceeding anyway")
+            record()
         }
 
         val receiver = object : BroadcastReceiver() {
@@ -366,12 +403,7 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
                 when (state) {
                     AudioManager.SCO_AUDIO_STATE_CONNECTED -> {
                         sendDebugEvent("BT SCO connected — starting AudioRecord")
-                        mainHandler.removeCallbacks(timeoutRunnable)
-                        unregisterScoReceiver()
-                        settleOnce {
-                            try { recordNextChunk(); promise.resolve(null) }
-                            catch (e: Exception) { failStart(promise, e) }
-                        }
+                        record()
                     }
                     AudioManager.SCO_AUDIO_STATE_DISCONNECTED ->
                         sendDebugEvent("BT SCO DISCONNECTED — waiting for CONNECTED or timeout")
@@ -381,15 +413,21 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
                 }
             }
         }
-        scoReceiver = receiver
-        reactApplicationContext.registerReceiver(receiver, IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED))
 
-        bluetoothScoStarted = true
-        audioManager.startBluetoothSco()
-        @Suppress("DEPRECATION")
-        audioManager.isBluetoothScoOn = true
-        sendDebugEvent("startBluetoothSco() called — timeout in ${BT_SCO_CONNECT_TIMEOUT_MS}ms")
-        mainHandler.postDelayed(timeoutRunnable, BT_SCO_CONNECT_TIMEOUT_MS)
+        cancelScoWait = { settleOnce { cancelStart() } }
+        try {
+            scoReceiver = receiver
+            reactApplicationContext.registerReceiver(receiver, IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED))
+
+            bluetoothScoStarted = true
+            audioManager.startBluetoothSco()
+            @Suppress("DEPRECATION")
+            audioManager.isBluetoothScoOn = true
+            sendDebugEvent("startBluetoothSco() called — timeout in ${BT_SCO_CONNECT_TIMEOUT_MS}ms")
+            mainHandler.postDelayed(timeoutRunnable, BT_SCO_CONNECT_TIMEOUT_MS)
+        } catch (e: Exception) {
+            settleOnce { failStart(promise, e) }
+        }
     }
 
     private fun unregisterScoReceiver() {
@@ -481,7 +519,7 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
                 if (isRecording && wasInterrupted) {
                     focusLossToken++
                     wasInterrupted = false
-                    recordNextChunk()
+                    if (!continueRecording()) return
                     syncNotification()
                     sendEvent("onRecordingInterruption", Arguments.createMap().apply { putString("phase", "resumed") })
                     sendDebugEvent("[Interruption] resumed recording")
@@ -514,7 +552,7 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
                     val result = requestAudioFocus()
                     if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                         wasInterrupted = false
-                        recordNextChunk()
+                        if (!continueRecording()) return@synchronized
                         syncNotification()
                         sendEvent("onRecordingInterruption", Arguments.createMap().apply { putString("phase", "resumed") })
                         sendDebugEvent("[Interruption] resumed recording (focus reacquired, attempt ${attempt + 1})")
@@ -537,7 +575,9 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
         isRecording = false
         wasInterrupted = false
         syncNotification()
+        cancelScoWait?.invoke()
         emitLastChunk(emptyLastChunkPayload())
+        stopBluetoothScoIfStarted()
         abandonAudioFocus()
         sendEvent("onRecordingInterruption", Arguments.createMap().apply {
             putString("phase", "failed")
@@ -558,6 +598,21 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
         putBoolean("empty", true)
     }
 
+    // Opens the next chunk of a recording that's already running. There's no start promise left to
+    // reject by then, so a failure is reported to JS as the end of the recording. Returns whether
+    // recording continued.
+    private fun continueRecording(): Boolean {
+        try {
+            recordNextChunk()
+            return true
+        } catch (e: Exception) {
+            sendDebugEvent("Failed to continue recording: ${e.message}")
+            failInterruption("recorder_start_failed")
+            return false
+        }
+    }
+
+    // Throws if the microphone or encoder can't be opened.
     private fun recordNextChunk(): Unit = synchronized(chunkLock) {
         if (!isRecording || wasInterrupted) return@synchronized
 
@@ -599,10 +654,7 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
 
         if (ar.state != AudioRecord.STATE_INITIALIZED) {
             ar.release()
-            sendDebugEvent("AudioRecord failed to initialize")
-            isRecording = false
-            syncNotification()
-            return@synchronized
+            throw IllegalStateException("AudioRecord failed to initialize")
         }
 
         val codecFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, SAMPLE_RATE, 1).apply {
@@ -633,7 +685,7 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
                 synchronized(chunkLock) {
                     if (isRecording && !wasInterrupted) {
                         finishCurrentChunk(isLast = false)
-                        recordNextChunk()
+                        continueRecording()
                     }
                 }
             }
@@ -720,7 +772,11 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
         releaseRecordingResources()
 
         var emitted = false
-        currentChunkFile?.let { file ->
+        // Forget and delete the file once it's read, so its audio can never be sent again as part
+        // of a later recording.
+        val finishedFile = currentChunkFile
+        currentChunkFile = null
+        finishedFile?.let { file ->
             if (file.exists() && file.length() > 0) {
                 try {
                     val base64 = Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
@@ -739,6 +795,7 @@ class AudioChunkingModule(reactContext: ReactApplicationContext) :
                     sendDebugEvent("Failed to read chunk: ${e.message}")
                 }
             }
+            file.delete()
         }
 
         // If this was the final chunk but it had no audio (or failed to read),

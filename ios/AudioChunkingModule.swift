@@ -42,6 +42,12 @@ class AudioChunkingModule: RCTEventEmitter {
     private let engineQueue = DispatchQueue(label: "com.isaacgrey.audiochunking.engine")
 
     private var isRecording = false
+    // Makes starting and ending a recording atomic: JS calls arrive on the module's method queue,
+    // the lock screen stop on the main thread. Never wait on another queue while holding it.
+    private let recordingLock = NSLock()
+    // Bumped by each start, so a slow start that was stopped and superseded can tell.
+    private var recordingSession = 0
+    private struct StartCancelled: Error {}
     private var chunkCounter = 0
     private let chunkDurationMs: Int = 120000
     private var sampleRate: Double = 44100
@@ -369,11 +375,15 @@ class AudioChunkingModule: RCTEventEmitter {
     @objc(startChunkedRecording:rejecter:)
     func startChunkedRecording(_ resolve: @escaping RCTPromiseResolveBlock,
                                rejecter reject: @escaping RCTPromiseRejectBlock) {
+        recordingLock.lock()
         guard !isRecording else {
+            recordingLock.unlock()
             resolve(nil)
             return
         }
         isRecording = true
+        recordingSession += 1
+        let session = recordingSession
         wasInterrupted = false
         // chunkCounter / lastChunkEmitted / consecutiveWriteFailures live in the engineQueue
         // domain (finishCurrentChunk and handleCapturedBuffer own them). Reset them ON
@@ -391,15 +401,16 @@ class AudioChunkingModule: RCTEventEmitter {
             self.lastChunkEmitted = false
             self.consecutiveWriteFailures = 0
         }
+        recordingLock.unlock()
 
         AVAudioSession.sharedInstance().requestRecordPermission { granted in
             guard granted else {
-                self.isRecording = false
-                self.updateLockScreenPlayer()
+                self.abandonStart(session)
                 reject("PERMISSION_DENIED", "User denied microphone", nil)
                 return
             }
             do {
+                try self.checkStillStarting(session)
                 try self.activateAudioSession()
 
                 // Guard against stale preferred input: the device may have been removed while the
@@ -426,15 +437,37 @@ class AudioChunkingModule: RCTEventEmitter {
                 }
 
                 self.sendEvent(withName: "onDebug", body: "[StartChunked] preferredInputUid=\(self.preferredInputUid ?? "nil")")
-                try self.engineQueue.sync { try self.startEngine() }
+                // Checked on engineQueue because a stop queues its teardown there: one that lands
+                // after this check still shuts down the engine started here.
+                try self.engineQueue.sync {
+                    try self.checkStillStarting(session)
+                    try self.startEngine()
+                }
                 self.updateLockScreenPlayer()
                 DispatchQueue.main.async { resolve(nil) }
+            } catch is StartCancelled {
+                reject("RECORDING_CANCELLED", "Stopped before recording began", nil)
             } catch {
-                self.isRecording = false
-                self.updateLockScreenPlayer()
+                self.abandonStart(session)
                 reject("AUDIO_SETUP_FAILED", error.localizedDescription, error)
             }
         }
+    }
+
+    // Throws if the recording was stopped while it was still starting, e.g. while iOS was asking
+    // for microphone permission.
+    private func checkStillStarting(_ session: Int) throws {
+        recordingLock.lock()
+        defer { recordingLock.unlock() }
+        guard isRecording, session == recordingSession else { throw StartCancelled() }
+    }
+
+    // Marks a failed start as not recording, unless a newer recording has replaced it.
+    private func abandonStart(_ session: Int) {
+        recordingLock.lock()
+        if session == recordingSession { isRecording = false }
+        recordingLock.unlock()
+        updateLockScreenPlayer()
     }
 
     @objc(stopRecording:rejecter:)
@@ -444,10 +477,16 @@ class AudioChunkingModule: RCTEventEmitter {
         resolve(nil)
     }
 
-    // Shared by stopRecording() and the lock screen stop. Does nothing if not recording.
-    private func endRecording() {
+    // Shared by stopRecording() and the lock screen stop. Does nothing if not recording. onEnding
+    // runs once it's certain this call is the one ending the recording, before the final
+    // onLastChunkReady goes out.
+    private func endRecording(onEnding: () -> Void = {}) {
+        // Held until the final chunk is queued, so a new recording can't start ahead of it.
+        recordingLock.lock()
+        defer { recordingLock.unlock() }
         guard isRecording else { return }
         isRecording = false
+        onEnding()
         updateLockScreenPlayer()
 
         if wasInterrupted {
@@ -491,11 +530,11 @@ class AudioChunkingModule: RCTEventEmitter {
     // isn't listening. onRemoteStop goes out before the final onLastChunkReady, so JS can run
     // its usual stop steps first; its own stopRecording() call then does nothing.
     private func stopFromLockScreen() {
-        guard isRecording else { return }
-        requestTimeToFinish()
-        sendEvent(withName: "onDebug", body: "[RemoteStop] wasInterrupted=\(wasInterrupted)")
-        sendEvent(withName: "onRemoteStop", body: nil)
-        endRecording()
+        endRecording {
+            requestTimeToFinish()
+            sendEvent(withName: "onDebug", body: "[RemoteStop] wasInterrupted=\(wasInterrupted)")
+            sendEvent(withName: "onRemoteStop", body: nil)
+        }
     }
 
     // Recording is what keeps the app running while the phone is locked, so iOS may suspend it
